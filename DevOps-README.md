@@ -1,393 +1,180 @@
-# ThermoRoute — DevOps Documentation
+# ThermoDispatch — DevOps & Cloud Architecture
 
-ThermoRoute is a cloud-native heat-aware route planning platform built with a Django backend, React frontend, PostgreSQL, and an AI explanation layer.
+> Infrastructure, delivery, Kubernetes operations, and deployment reference.
 
-This document focuses on the DevOps architecture, deployment, automation, security, and operational workflow.
+ThermoDispatch is a heat-aware route-planning platform with a React frontend, Django REST backend, and PostgreSQL data layer. This document covers its DevOps deployment model. For application features and local development, see the [main README](README.md).
 
-## 1. DevOps Architecture
+## Architecture at a glance
 
-```text
-                         GitHub Repository
-                                |
-                +---------------+---------------+
-                |                               |
-          GitHub Actions                   GitOps / Helm
-                |                               |
-       Build & Test / Docker                ArgoCD
-                |                               |
-                v                               v
-          Docker Hub  <---------------- Kubernetes Manifests
-                |                               |
-                |                         AWS EKS Cluster
-                |                               |
-                |                +--------------+--------------+
-                |                |              |              |
-                |           Frontend         Backend       PostgreSQL
-                |                |              |
-                |                +------ Service +------+
-                |                               |
-                v                               v
-             AWS ALB  <-------------------- Backend API
-                |
-             End User
-```
+![ThermoDispatch AWS architecture](docs/images/thermodispatch-aws-architecture.svg)
 
-### Main DevOps components
+Traffic enters through an AWS Application Load Balancer managed by the AWS Load Balancer Controller. Kubernetes Ingress defines routing configuration; the ALB is the external load-balancing resource. Inside EKS, frontend and backend run as separate Deployments behind Services. PostgreSQL runs as a StatefulSet with a dedicated Service.
 
-| Component | Purpose |
-|---|---|
-| Docker | Containerization |
-| GitHub Actions | CI/CD automation |
-| Docker Hub | Container image registry |
-| Kubernetes | Container orchestration |
-| Helm | Kubernetes package/configuration management |
-| ArgoCD | GitOps continuous delivery |
-| ArgoCD Image Updater | Automated image tag updates |
-| Sealed Secrets | Kubernetes secret management |
-| HPA | Automatic pod scaling |
-| NetworkPolicies | Pod-level network isolation |
-| AWS EKS | Managed Kubernetes cluster |
-| AWS ALB Ingress | External application access |
-| Terraform | Infrastructure as Code |
+> **Environment distinction:** PostgreSQL is optional for local development when database-backed models are not needed. The Kubernetes deployment described here uses a PostgreSQL StatefulSet.
+
+## Technology overview
+
+| Area | Technology | Responsibility |
+|---|---|---|
+| Containers | Docker | Package frontend and backend |
+| CI | GitHub Actions | Validate, build, publish images |
+| Registry | Docker Hub | Store versioned images |
+| Orchestration | Kubernetes on AWS EKS | Run application workloads |
+| Packaging | Helm | Configure Kubernetes resources |
+| GitOps | Argo CD | Reconcile desired state from Git |
+| Image automation | Argo CD Image Updater | Update Helm image parameters |
+| Secrets | Sealed Secrets | Encrypt Kubernetes secret manifests |
+| Scaling | HPA | Scale backend replicas by CPU |
+| Network security | NetworkPolicies | Restrict pod communication |
+| Infrastructure | Terraform | Provision AWS networking and EKS |
+| Ingress | AWS Load Balancer Controller / ALB | External application access |
+
+## 1. AWS and Kubernetes architecture
+
+![ThermoDispatch AWS architecture](docs/images/thermodispatch-aws-architecture.svg)
+
+### Request path
+
+1. A user reaches the application through the AWS Application Load Balancer.
+2. The ALB forwards traffic according to Kubernetes Ingress configuration.
+3. The frontend Service routes traffic to frontend Pods.
+4. Frontend-to-backend requests use the backend Service.
+5. The backend connects to PostgreSQL through its Service.
+
+EKS provides the managed Kubernetes control plane; application workloads run on configured worker nodes.
+
+### Workloads and Services
+
+| Workload | Kubernetes controller | Service |
+|---|---|---|
+| Frontend | Deployment | `thermoroute-frontend` |
+| Backend | Deployment | `thermoroute-backend` |
+| PostgreSQL | StatefulSet | `thermoroute-postgres` |
+
+The application namespace is `thermoroute`.
 
 ## 2. Containerization
 
-ThermoRoute uses separate containers for the frontend and backend.
+The frontend and backend are built and shipped separately:
 
-### Backend
+| Component | Image |
+|---|---|
+| Backend | `sohila12/thermoroute-backend:<tag>` |
+| Frontend | `sohila12/thermoroute-frontend:<tag>` |
 
-```text
-sohila12/thermoroute-backend:<tag>
-```
-
-### Frontend
-
-```text
-sohila12/thermoroute-frontend:<tag>
-```
-
-Images are tagged using versioned tags and/or Git commit SHA values instead of relying only on `latest`, making deployments traceable to a specific application version.
+Use traceable version tags (including Git commit SHA tags where configured) rather than relying only on `latest`. This makes deployed versions identifiable and supports controlled rollbacks.
 
 ## 3. CI/CD with GitHub Actions
 
-The CI/CD workflow is separated into application pipelines for the frontend and backend.
+![ThermoDispatch CI/CD and GitOps flow](docs/images/thermodispatch-cicd-gitops.svg)
 
-```text
-Developer
-   |
-   v
-Git Push
-   |
-   v
-GitHub Actions
-   |
-   +--> Test / Build
-   |
-   +--> Docker Build
-   |
-   +--> Push Image
-   |
-   v
-Docker Hub
-```
+Frontend and backend pipelines are maintained separately. The documented pipeline performs repository checkout, validation/testing, Docker image building, registry authentication, and image publishing to Docker Hub.
 
-The pipeline automates repository checkout, application validation/testing, Docker image building, Docker Hub authentication, image pushing, and versioned image tagging.
+- Build frontend and backend independently.
+- Tag images with traceable versions.
+- Push images to Docker Hub.
+- Store registry credentials in GitHub Actions secrets; never commit credentials.
 
-## 4. GitOps with ArgoCD
+CI publishes images; deployment is handled through GitOps.
 
-ArgoCD synchronizes the Kubernetes cluster with the application's Git repository.
+## 4. GitOps with Argo CD
 
-```text
-Git Repository
-      |
-      v
- Helm Chart
-      |
-      v
-    ArgoCD
-      |
-      v
-   AWS EKS
-```
+Argo CD continuously reconciles the cluster with desired state stored in Git.
 
-The ArgoCD application uses the ThermoRoute repository, the `helm/thermoroute` deployment path, the `thermoroute` namespace, automated synchronization, automated pruning, and self-healing.
+| Setting | Value |
+|---|---|
+| Helm chart path | `helm/thermoroute` |
+| Kubernetes namespace | `thermoroute` |
+| Automated sync | Enabled |
+| Prune | Enabled |
+| Self-heal | Enabled |
 
-The preferred deployment model is:
+Deployment configuration is maintained in Git and packaged in Helm. Argo CD watches the configured repository path and applies the desired state to EKS. Prefer Git changes over unmanaged manual edits in the cluster.
 
-```text
-Helm / configuration change
-        |
-        v
-      Git Push
-        |
-        v
-      ArgoCD
-        |
-        v
- Kubernetes Cluster
-```
+## 5. Automated image updates
 
-## 5. ArgoCD Image Updater
+![ThermoDispatch CI/CD and GitOps flow](docs/images/thermodispatch-cicd-gitops.svg)
 
-ArgoCD Image Updater automates container image updates.
+Argo CD Image Updater monitors published images and updates the Helm parameters used by the Argo CD application:
 
-```text
-GitHub Actions
-      |
-      v
-Build Docker Image
-      |
-      v
-Docker Hub
-      |
-      v
-ArgoCD Image Updater
-      |
-      v
-ArgoCD
-      |
-      v
-AWS EKS
-```
+1. GitHub Actions builds and pushes an image.
+2. Image Updater detects an eligible image tag.
+3. Image Updater updates the configured Helm image parameters.
+4. Argo CD reconciles the updated desired state.
+5. Kubernetes rolls out the updated workload.
 
-This reduces the need to manually update image tags after successful image builds.
+Exact image-selection rules and parameter names are defined by the repository's Image Updater configuration.
 
-## 6. Kubernetes
+## 6. Kubernetes resources
 
-The application runs in the Kubernetes namespace:
+![ThermoDispatch Kubernetes resources](docs/images/thermodispatch-kubernetes-resources.svg)
 
-```text
-thermoroute
-```
+### Deployments and Services
 
-Main workloads:
+Frontend and backend are separate Deployments, each exposed through its own Kubernetes Service. PostgreSQL is deployed as a StatefulSet and exposed through its database Service.
 
-```text
-Frontend Deployment
-Backend Deployment
-PostgreSQL StatefulSet
-```
+### Resource requests and limits
 
-Main services:
-
-```text
-thermoroute-frontend
-thermoroute-backend
-thermoroute-postgres
-```
-
-Frontend and backend use separate Deployments and Services so they can be scaled and updated independently.
-
-## 7. Helm
-
-The Kubernetes configuration is packaged as:
-
-```text
-helm/
-└── thermoroute/
-```
-
-The chart manages configurable values for:
-
-- Container images
-- Replica counts
-- Ports
-- Resources
-- Services
-- Ingress
-- HPA
-- NetworkPolicies
-- Environment configuration
-- Secrets
-
-Configuration is controlled through `values.yaml`.
-
-## 8. Kubernetes Resource Management
-
-Resource requests and limits are configured for application containers.
-
-Example:
+Example values documented for application containers:
 
 ```yaml
 resources:
   requests:
     cpu: 100m
     memory: 128Mi
-
   limits:
     cpu: 500m
     memory: 512Mi
 ```
 
-Requests provide Kubernetes with the minimum expected resources, while limits constrain resource consumption.
+Requests inform scheduling; limits constrain container resource consumption. Confirm final values in Helm values and rendered manifests before changing production sizing.
 
-## 9. Horizontal Pod Autoscaling
+### Horizontal Pod Autoscaler
 
-The backend uses a Horizontal Pod Autoscaler.
+| Setting | Value |
+|---|---:|
+| Minimum replicas | 2 |
+| Maximum replicas | 5 |
+| Target CPU utilization | 70% |
 
-Configured strategy:
+The backend HPA adjusts replica count based on observed CPU utilization within the configured bounds.
 
-```text
-Minimum replicas: 2
-Maximum replicas: 5
-Target CPU utilization: 70%
-```
+### Health probes
 
-Conceptually:
+- **Liveness:** detects a container that is no longer functioning; Kubernetes can restart it.
+- **Readiness:** indicates whether a Pod should receive traffic. Unready Pods are removed from Service endpoints.
 
-```text
-Low traffic
-   |
-   v
-2 pods
+### NetworkPolicies
 
-High CPU / traffic
-   |
-   v
-3 -> 4 -> 5 pods
-```
+NetworkPolicies restrict pod-to-pod communication. The intended application flow is **Frontend → Backend → PostgreSQL**. This is a high-level application flow, not an exhaustive allow-list: DNS, ingress-controller, monitoring, and required egress paths must also be considered in the actual policies.
 
-## 10. Health Probes
+## 7. Secrets and configuration
 
-The backend includes Kubernetes health checks.
+Sensitive settings identified by the project include:
 
-### Liveness Probe
+- `SECRET_KEY`
+- `DB_PASSWORD`
+- `POSTGRES_PASSWORD`
+- `FORTYGUARD_API_KEY`
+- `GEOAPIFY_API_KEY`
+- `TOMTOM_API_KEY`
 
-Determines whether the application container is still functioning. An unhealthy container can be restarted by Kubernetes.
+Sealed Secrets allow encrypted secret manifests to be stored in Git. The Sealed Secrets controller decrypts them inside the cluster into Kubernetes Secret resources.
 
-### Readiness Probe
+Never commit plaintext credentials, local `.env` files, or unencrypted secret values. Keep non-sensitive configuration separate from secret material.
 
-Determines whether the application is ready to receive traffic. An unhealthy readiness state prevents traffic from being routed to that pod.
+## 8. AWS infrastructure with Terraform
 
-## 11. Network Policies
+![ThermoDispatch Terraform infrastructure](docs/images/thermodispatch-terraform-infrastructure.svg)
 
-NetworkPolicies restrict pod-to-pod communication.
+The documented Terraform layer defines:
 
-The intended application flow is:
-
-```text
-Frontend
-   |
-   v
-Backend
-   |
-   v
-PostgreSQL
-```
-
-This avoids unrestricted network communication between all application pods and adds a Kubernetes-level security layer.
-
-## 12. Secrets and Configuration
-
-Sensitive configuration is managed separately from normal application configuration.
-
-Sensitive values include:
-
-```text
-SECRET_KEY
-DB_PASSWORD
-POSTGRES_PASSWORD
-FORTYGUARD_API_KEY
-GEOAPIFY_API_KEY
-TOMTOM_API_KEY
-```
-
-Sealed Secrets are used to manage encrypted Kubernetes secrets through GitOps.
-
-```text
-Encrypted Secret
-      |
-      v
-Git Repository
-      |
-      v
-ArgoCD
-      |
-      v
-Sealed Secrets Controller
-      |
-      v
-Kubernetes Secret
-```
-
-Non-sensitive configuration can be managed separately from secret values.
-
-## 13. AWS EKS Deployment
-
-ThermoRoute is deployed to Amazon Elastic Kubernetes Service (EKS).
-
-```text
-                         Internet
-                            |
-                            v
-                     AWS ALB Ingress
-                            |
-                            v
-                    Frontend Service
-                            |
-                            v
-                    Frontend Pods
-                            |
-                            v
-                    Backend Service
-                            |
-                            v
-                    Backend Pods
-                            |
-                            v
-                  PostgreSQL Service
-                            |
-                            v
-                    PostgreSQL Pod
-```
-
-EKS provides the managed Kubernetes control plane while application workloads run on the configured worker nodes.
-
-## 14. AWS ALB Ingress
-
-The application uses an AWS Application Load Balancer through the Kubernetes AWS Load Balancer Controller.
-
-```text
-Browser
-   |
-   v
-AWS ALB
-   |
-   v
-Kubernetes Ingress
-   |
-   v
-Frontend Service
-   |
-   v
-Frontend Pods
-```
-
-The frontend communicates with the backend through the Kubernetes service.
-
-## 15. Infrastructure as Code with Terraform
-
-AWS infrastructure is managed using Terraform.
-
-The Terraform layer defines infrastructure such as:
-
-```text
-AWS Provider
-     |
-     v
-VPC
-├── Public Subnets
-├── Private Subnets
-└── NAT Gateway
-     |
-     v
-EKS Cluster
-     |
-     v
-EKS Node Group
-```
-
-Terraform provides reproducible, version-controlled, declarative infrastructure management.
+- AWS provider configuration
+- VPC
+- Public and private subnets
+- NAT Gateway
+- EKS cluster
+- EKS node group
 
 Typical workflow:
 
@@ -397,252 +184,93 @@ terraform plan
 terraform apply
 ```
 
-To remove infrastructure:
+To remove the environment:
 
 ```bash
 terraform destroy
 ```
 
-> Run `terraform destroy` only when the entire environment is intentionally being removed.
+> Run `terraform destroy` only when the entire environment is intentionally being removed. Review the plan carefully before applying or destroying infrastructure.
 
-## 16. Deployment Workflow
+## 9. End-to-end deployment lifecycle
 
-The complete deployment flow is:
+1. A developer pushes application code.
+2. GitHub Actions validates and builds the relevant image.
+3. The image is pushed to Docker Hub with a traceable tag.
+4. Argo CD Image Updater detects an eligible image and updates Helm parameters.
+5. Argo CD reconciles the desired state.
+6. Helm configuration is rendered/applied to EKS.
+7. Kubernetes updates the relevant workload.
+8. The AWS ALB exposes the application to end users.
 
-```text
-1. Developer pushes code
-            |
-            v
-2. GitHub Actions
-            |
-            +----> Tests / Validation
-            |
-            +----> Docker Build
-            |
-            v
-3. Docker Hub
-            |
-            v
-4. ArgoCD Image Updater
-            |
-            v
-5. ArgoCD
-            |
-            v
-6. Helm
-            |
-            v
-7. Kubernetes / AWS EKS
-            |
-            v
-8. AWS ALB
-            |
-            v
-9. End User
-```
+Application configuration changes follow GitOps too: update Helm configuration in Git and let Argo CD synchronize it.
 
-## 17. Useful Kubernetes Commands
-
-Check application resources:
+## 10. Useful Kubernetes commands
 
 ```bash
 kubectl get all -n thermoroute
-```
-
-Check pods:
-
-```bash
 kubectl get pods -n thermoroute
-```
-
-Check services:
-
-```bash
+kubectl get deployments,statefulsets -n thermoroute
 kubectl get svc -n thermoroute
-```
-
-Check ingress:
-
-```bash
 kubectl get ingress -n thermoroute
-```
-
-Check pod logs:
-
-```bash
 kubectl logs <pod-name> -n thermoroute
-```
-
-Describe a pod:
-
-```bash
 kubectl describe pod <pod-name> -n thermoroute
-```
-
-Check HPA:
-
-```bash
 kubectl get hpa -n thermoroute
-```
-
-Check NetworkPolicies:
-
-```bash
 kubectl get networkpolicy -n thermoroute
 ```
 
-## 18. Useful Helm Commands
-
-Render the chart locally:
+## 11. Useful Helm commands
 
 ```bash
 helm template thermoroute ./helm/thermoroute -n thermoroute
-```
-
-Validate the chart:
-
-```bash
 helm lint ./helm/thermoroute
-```
-
-Install or upgrade:
-
-```bash
-helm upgrade --install thermoroute ./helm/thermoroute   -n thermoroute   --create-namespace
-```
-
-Check release:
-
-```bash
+helm upgrade --install thermoroute ./helm/thermoroute -n thermoroute --create-namespace
 helm list -n thermoroute
-```
-
-Check release history:
-
-```bash
 helm history thermoroute -n thermoroute
 ```
 
-## 19. Useful ArgoCD Commands
+When Argo CD owns the application, prefer Git changes and Argo CD reconciliation over a separate manual Helm release that could compete with GitOps.
 
-List applications:
+## 12. Useful Argo CD commands
 
 ```bash
 kubectl get applications -n argocd
-```
-
-Inspect ThermoRoute:
-
-```bash
 kubectl get application thermoroute-application -n argocd
-```
-
-Check ArgoCD application details:
-
-```bash
 kubectl describe application thermoroute-application -n argocd
 ```
 
-The preferred approach is to make configuration changes in Git and allow ArgoCD to synchronize them instead of manually changing resources in the cluster.
+## 13. Troubleshooting workflow
 
-## 20. Troubleshooting Approach
+1. **Pod status:** `kubectl get pods -n thermoroute` — look for `Pending`, `CrashLoopBackOff`, and `ImagePullBackOff`.
+2. **Events and configuration:** `kubectl describe pod <pod-name> -n thermoroute` — inspect scheduling, image-pull, probe, volume, and container events.
+3. **Logs:** `kubectl logs <pod-name> -n thermoroute`.
+4. **Services/endpoints:** `kubectl get svc,endpoints -n thermoroute` — verify selectors and ready endpoints.
+5. **Ingress/ALB:** `kubectl describe ingress -n thermoroute` — inspect events and controller logs if provisioning or target health fails.
+6. **Autoscaling/policies:** `kubectl get hpa,networkpolicy -n thermoroute`.
+7. **GitOps:** `kubectl describe application thermoroute-application -n argocd`.
 
-For deployment problems, use the following order:
+Identify whether the issue belongs to the application, image, workload, Service, Ingress/ALB, or Argo CD reconciliation layer before changing resources.
 
-### 1. Check pods
+## 14. DevOps practices represented
 
-```bash
-kubectl get pods -n thermoroute
-```
-
-Look for:
-
-```text
-Running
-Pending
-CrashLoopBackOff
-ImagePullBackOff
-```
-
-### 2. Check pod events
-
-```bash
-kubectl describe pod <pod-name> -n thermoroute
-```
-
-### 3. Check logs
-
-```bash
-kubectl logs <pod-name> -n thermoroute
-```
-
-### 4. Check services
-
-```bash
-kubectl get svc -n thermoroute
-```
-
-### 5. Check endpoints
-
-```bash
-kubectl get endpoints -n thermoroute
-```
-
-### 6. Check ingress
-
-```bash
-kubectl get ingress -n thermoroute
-```
-
-### 7. Check ArgoCD
-
-```bash
-kubectl get application thermoroute-application -n argocd
-```
-
-This helps identify whether an issue is at the application, container, Kubernetes, service, ingress, or GitOps layer.
-
-## 21. Key DevOps Practices Implemented
-
-- Containerized frontend and backend
-- Automated CI/CD
-- Versioned Docker images
-- Kubernetes orchestration
-- Helm-based deployments
-- GitOps with ArgoCD
-- Automated image updates
-- AWS EKS deployment
-- AWS ALB-based ingress
-- Horizontal Pod Autoscaling
-- CPU/memory resource management
+- Separate frontend and backend images
+- Automated GitHub Actions build and publish pipelines
+- Traceable image tags
+- Kubernetes Deployments, Services, and PostgreSQL StatefulSet
+- Helm-based configuration
+- Argo CD GitOps reconciliation
+- Automated image updates through Helm parameters
+- AWS EKS and ALB-based ingress
+- Terraform-managed AWS infrastructure
+- Backend HPA and resource requests/limits
 - Liveness and readiness probes
 - Kubernetes NetworkPolicies
-- Sealed Secrets
-- Infrastructure as Code with Terraform
-- Reproducible and version-controlled deployment configuration
+- Sealed Secrets for sensitive configuration
 
-## 22. Project Outcome
+## Project outcome
 
-ThermoRoute is deployed as a cloud-native application using AWS EKS and Kubernetes.
+The setup provides a repeatable path from source changes to container images and Kubernetes workloads on AWS EKS. CI builds and publishes images, Image Updater maintains configured image parameters, and Argo CD reconciles the Helm-based desired state. Terraform provides version-controlled infrastructure definitions, while Kubernetes resources support service discovery, scaling, health management, and network isolation.
 
-The project combines application development with production-oriented DevOps practices:
+---
 
-```text
-Application
-    +
-Containerization
-    +
-CI/CD
-    +
-GitOps
-    +
-Kubernetes
-    +
-AWS EKS
-    +
-Infrastructure as Code
-    +
-Security & Reliability
-```
-
-The resulting architecture provides an automated and reproducible path from source code changes to a running application in AWS.
+**Related documentation:** [Application README](README.md) · [Helm chart](helm/thermoroute) · [Terraform configuration](terraform)
